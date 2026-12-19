@@ -1,0 +1,416 @@
+From 9bc9a1a58495337b9c320c88745e227dacb21c3e Mon Sep 17 00:00:00 2001
+From: Artem A <artemabramov@pm.me>
+Date: Sun, 11 Oct 2026 18:55:19 +0400
+Subject: [PATCH 5/6] adaptive: derive Lenovo software-OEM conditions from
+ odvp1/odvp4
+
+---
+ Android.mk                |   1 +
+ Makefile.am               |   1 +
+ src/thd_gddv.cpp          |   5 +
+ src/thd_sw_oem_lenovo.cpp | 260 ++++++++++++++++++++++++++++++++++++++
+ src/thd_sw_oem_lenovo.h   |  78 ++++++++++++
+ 5 files changed, 345 insertions(+)
+ create mode 100644 src/thd_sw_oem_lenovo.cpp
+ create mode 100644 src/thd_sw_oem_lenovo.h
+
+diff --git a/Android.mk b/Android.mk
+index a2aa33c..b4b84d9 100644
+--- a/Android.mk
++++ b/Android.mk
+@@ -44,6 +44,7 @@ LOCAL_SRC_FILES := \
+ 		src/thd_lzma_dec.cpp \
+ 		src/LzmaDec.c \
+ 		src/thd_gddv.cpp \
++		src/thd_sw_oem_lenovo.cpp \
+ 		src/thd_platform.cpp \
+ 		src/thd_platform_intel.cpp \
+ 		src/thd_platform_arm.cpp \
+diff --git a/Makefile.am b/Makefile.am
+index 911596f..64d1a00 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -82,6 +82,7 @@ thermald_SOURCES = \
+ 	src/thd_sensor_rapl_power.cpp \
+ 	src/thd_zone_rapl_power.cpp \
+ 	src/thd_gddv.cpp \
++	src/thd_sw_oem_lenovo.cpp \
+ 	thermald-resource.c \
+ 	src/thd_lzma_dec.cpp \
+ 	src/LzmaDec.c \
+diff --git a/src/thd_gddv.cpp b/src/thd_gddv.cpp
+index dd5ebe2..b3da5a5 100644
+--- a/src/thd_gddv.cpp
++++ b/src/thd_gddv.cpp
+@@ -33,6 +33,7 @@
+ #include <sstream>
+ #include <sys/types.h>
+ #include "thd_gddv.h"
++#include "thd_sw_oem_lenovo.h"
+ #include "thd_util.h"
+ 
+ /* From esif_lilb_datavault.h */
+@@ -2261,6 +2262,10 @@ skip_load:
+ 		return THD_FATAL_ERROR;
+ 	}
+ 
++	if (!sw_oem_provider)
++		set_sw_oem_provider(cthd_sw_oem_lenovo::create(int3400_base_path,
++				conditions, targets));
++
+ #ifndef ANDROID
+ 	setup_input_devices();
+ 
+diff --git a/src/thd_sw_oem_lenovo.cpp b/src/thd_sw_oem_lenovo.cpp
+new file mode 100644
+index 0000000..14110dc
+--- /dev/null
++++ b/src/thd_sw_oem_lenovo.cpp
+@@ -0,0 +1,260 @@
++/*
++ * thd_sw_oem_lenovo.cpp: Software-OEM conditions from the Lenovo firmware mode
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License version
++ * 2 or later as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA
++ * 02110-1301, USA.
++ *
++ */
++
++#include <inttypes.h>
++#include <fstream>
++#include <memory>
++#include <set>
++#include <sstream>
++#include "thd_sw_oem_lenovo.h"
++#include "thd_sys_fs.h"
++#include "thd_util.h"
++
++namespace {
++
++struct mode_family {
++	const char *label;
++	// Target names (case insensitive), nullptr terminated
++	const char *names[3];
++	// Without it the tables are not the expected ones
++	bool required;
++};
++
++// Indexed by cthd_sw_oem_lenovo::lenovo_mode
++const struct mode_family families[] = {
++	{ "AC balance", { "AC_Balance_Single", "AC_Balance_Double", nullptr }, true },
++	{ "AC performance", { "AC_Performance_Single", "AC_Performance_Double", nullptr }, true },
++	{ "AC quiet", { "AC_Quiet_Single", "AC_Quiet_Double", nullptr }, true },
++	{ "AC extreme", { "AC_Extreme_Single", "AC_Extreme_Double", nullptr }, false },
++	/*
++	 * The battery targets also exist as X_TSP: no passive trips, PL1 fixed at
++	 * the upper clamp of the firmware's GPU power sharing method (SDCT). What
++	 * selects them on Windows is not known, so the plain ones, which have
++	 * passive trips like the AC targets, are used.
++	 */
++	{ "DC balance 80Wh", { "DC_Balance_80WH", nullptr, nullptr }, false },
++	{ "DC quiet 80Wh", { "DC_quiet_80WH", nullptr, nullptr }, false },
++	{ "DC balance 60Wh", { "DC_Balance_60WH", nullptr, nullptr }, false },
++	{ "DC quiet 60Wh", { "DC_quiet_60WH", nullptr, nullptr }, false },
++};
++
++bool in_family(const struct mode_family &family, const std::string &name) {
++	for (int i = 0; family.names[i]; ++i) {
++		if (!thd_strcasecmp_n(family.names[i], name.c_str()))
++			return true;
++	}
++
++	return false;
++}
++
++bool is_sw_oem(uint64_t id) {
++	return id >= SW_OEM_CONDITION_BASE_ID && id < PARTICIPANT_CONDITION_BASE_ID;
++}
++
++std::string set_target_name(const std::vector<struct condition> &condition_set,
++		const std::vector<struct adaptive_target> &targets) {
++	if (condition_set.empty())
++		return "";
++
++	for (unsigned int i = 0; i < targets.size(); ++i) {
++		if (targets[i].target_id == (uint64_t) condition_set[0].target)
++			return targets[i].name;
++	}
++
++	return "";
++}
++
++}
++
++cthd_sw_oem_lenovo* cthd_sw_oem_lenovo::create(
++		const std::string &int3400_base_path,
++		const std::vector<std::vector<struct condition>> &conditions,
++		const std::vector<struct adaptive_target> &targets) {
++	std::string vendor;
++	std::ifstream dmi("/sys/class/dmi/id/sys_vendor");
++	std::string names[LENOVO_MODE_COUNT];
++	bool sw_oem_used = false;
++
++	if (!dmi || !getline(dmi, vendor) || vendor != "LENOVO")
++		return nullptr;
++
++	/*
++	 * Conditions the provider doesn't set evaluate as 0, so a software-OEM
++	 * condition other than "== value" (value != 0) could select a target
++	 * by accident.
++	 */
++	for (unsigned int i = 0; i < conditions.size(); ++i) {
++		for (unsigned int j = 0; j < conditions[i].size(); ++j) {
++			const struct condition &c = conditions[i][j];
++
++			if (!is_sw_oem(c.condition))
++				continue;
++			sw_oem_used = true;
++			if (c.comparison != ADAPTIVE_EQUAL || !c.argument) {
++				thd_log_info("sw-oem: Lenovo: condition set %u tests SwOem(0x%"
++						PRIx64 ") other than == value, not using the Lenovo "
++						"mapping\n", i, c.condition);
++				return nullptr;
++			}
++		}
++	}
++
++	if (!sw_oem_used)
++		return nullptr;
++
++	std::unique_ptr<cthd_sw_oem_lenovo> provider(
++			new cthd_sw_oem_lenovo(int3400_base_path));
++
++	for (int m = 0; m < LENOVO_MODE_COUNT; ++m) {
++		const struct mode_family &family = families[m];
++		struct mode_condition &mode = provider->modes[m];
++		std::set<std::string> found;
++		bool ambiguous = false;
++
++		// Every condition set of the mode tests the same single condition
++		for (unsigned int i = 0; i < conditions.size(); ++i) {
++			std::string name = set_target_name(conditions[i], targets);
++			int count = 0;
++
++			if (!in_family(family, name))
++				continue;
++
++			for (unsigned int j = 0; j < conditions[i].size(); ++j) {
++				const struct condition &c = conditions[i][j];
++
++				if (!is_sw_oem(c.condition))
++					continue;
++				++count;
++				if (mode.valid && (mode.id != c.condition || mode.value != c.argument))
++					ambiguous = true;
++				mode.valid = true;
++				mode.id = c.condition;
++				mode.value = c.argument;
++			}
++			if (count != 1)
++				ambiguous = true;
++			found.insert(name);
++		}
++
++		// ... and that condition selects nothing else
++		for (unsigned int i = 0; mode.valid && i < conditions.size(); ++i) {
++			if (in_family(family, set_target_name(conditions[i], targets)))
++				continue;
++			for (unsigned int j = 0; j < conditions[i].size(); ++j) {
++				if (conditions[i][j].condition == mode.id)
++					ambiguous = true;
++			}
++		}
++
++		if (ambiguous) {
++			thd_log_info("sw-oem: Lenovo: %s targets don't map to exactly one "
++					"software-OEM condition, not using the Lenovo mapping\n",
++					family.label);
++			return nullptr;
++		}
++		if (!mode.valid && family.required) {
++			thd_log_info("sw-oem: Lenovo: no %s target, not using the Lenovo "
++					"mapping\n", family.label);
++			return nullptr;
++		}
++
++		for (std::set<std::string>::const_iterator it = found.begin();
++				it != found.end(); ++it)
++			names[m] += (names[m].empty() ? "" : ", ") + *it;
++	}
++
++	for (int m = 0; m < LENOVO_MODE_COUNT; ++m) {
++		if (provider->modes[m].valid)
++			thd_log_info("sw-oem: Lenovo: %s -> SwOem(0x%" PRIx64 ")=%d (%s)\n",
++					families[m].label, provider->modes[m].id,
++					provider->modes[m].value, names[m].c_str());
++		else
++			thd_log_info("sw-oem: Lenovo: %s -> no target, control is "
++					"released in this mode\n", families[m].label);
++	}
++
++	return provider.release();
++}
++
++/*
++ * odvp1/odvp4 are cached by the kernel and refreshed on every
++ * Notify(IETM, 0x88), so reading them once per engine iteration is cheap.
++ * On battery the firmware itself forces performance, extreme and custom to
++ * balance (odvp1 = 0); 1 and 4 are mapped to balance there defensively.
++ * Whatever can't be mapped releases control rather than applying a target
++ * meant for another mode or power source.
++ */
++void cthd_sw_oem_lenovo::update(struct sw_oem_state &state) {
++	csys_fs sysfs(int3400_base_path);
++	std::ostringstream desc;
++	int mode, power;
++	int m = -1;
++
++	if (sysfs.read("odvp1", &mode) < 0 || sysfs.read("odvp4", &power) < 0) {
++		state.release = true;
++		state.description = "Lenovo: can't read odvp1/odvp4: releasing control";
++		return;
++	}
++
++	desc << "Lenovo: odvp1=" << mode << " odvp4=" << power << ": ";
++
++	if (mode == 3) {
++		desc << "custom mode, the firmware applies the user's limits";
++	} else if (mode >= 5 && mode <= 14) {
++		desc << "machine-learning mode, the firmware sets the limits";
++	} else if (power == 1) {
++		switch (mode) {
++		case 0:
++			m = AC_BALANCE;
++			break;
++		case 1:
++			m = AC_PERFORMANCE;
++			break;
++		case 2:
++			m = AC_QUIET;
++			break;
++		case 4:
++			m = AC_EXTREME;
++			break;
++		default:
++			break;
++		}
++	} else if (power == 0 || power == 2) {
++		if (mode == 2)
++			m = power == 2 ? DC_QUIET_60WH : DC_QUIET_80WH;
++		else if (mode == 0 || mode == 1 || mode == 4)
++			m = power == 2 ? DC_BALANCE_60WH : DC_BALANCE_80WH;
++	}
++
++	if (m < 0) {
++		if (mode != 3 && (mode < 5 || mode > 14))
++			desc << "unknown mode or power source";
++		desc << ": releasing control";
++		state.release = true;
++	} else if (!modes[m].valid) {
++		desc << families[m].label << ", no target: releasing control";
++		state.release = true;
++	} else {
++		desc << families[m].label << " -> SwOem(0x" << std::hex << modes[m].id
++				<< std::dec << ")=" << modes[m].value;
++		state.values[modes[m].id] = modes[m].value;
++	}
++
++	state.description = desc.str();
++}
+diff --git a/src/thd_sw_oem_lenovo.h b/src/thd_sw_oem_lenovo.h
+new file mode 100644
+index 0000000..7220c9e
+--- /dev/null
++++ b/src/thd_sw_oem_lenovo.h
+@@ -0,0 +1,78 @@
++/*
++ * thd_sw_oem_lenovo.h: Software-OEM conditions from the Lenovo firmware mode
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License version
++ * 2 or later as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA
++ * 02110-1301, USA.
++ *
++ */
++
++#ifndef THD_SW_OEM_LENOVO_H_
++#define THD_SW_OEM_LENOVO_H_
++
++#include <string>
++#include <vector>
++#include "thd_gddv.h"
++
++/*
++ * Lenovo gaming laptops (e.g. Legion 5 15IAX10, 2025) select the per-mode CPU
++ * targets only through software-OEM conditions, which Lenovo's Windows
++ * software sets. The firmware still publishes everything needed in ODVP:
++ *   odvp1  thermal mode: 0 balance, 1 performance, 2 quiet, 3 custom,
++ *          4 extreme, 5-14 machine-learning modes (firmware sets the limits)
++ *   odvp4  power source: 1 AC; on battery 2 for a 60 Wh battery, else 0
++ * Every change is followed by Notify(IETM, 0x88), i.e. an INT3400 uevent.
++ *
++ * The condition IDs differ between table versions, so they are resolved by
++ * target name from APCT/APAT: each mode must map to exactly one condition.
++ */
++class cthd_sw_oem_lenovo: public cthd_sw_oem_provider {
++public:
++	enum lenovo_mode {
++		AC_BALANCE,
++		AC_PERFORMANCE,
++		AC_QUIET,
++		AC_EXTREME,
++		DC_BALANCE_80WH,
++		DC_QUIET_80WH,
++		DC_BALANCE_60WH,
++		DC_QUIET_60WH,
++		LENOVO_MODE_COUNT
++	};
++
++	// nullptr unless this is a Lenovo system whose tables map unambiguously
++	static cthd_sw_oem_lenovo* create(const std::string &int3400_base_path,
++			const std::vector<std::vector<struct condition>> &conditions,
++			const std::vector<struct adaptive_target> &targets);
++
++	const char* get_name() const override {
++		return "Lenovo firmware mode (odvp1, odvp4)";
++	}
++	void update(struct sw_oem_state &state) override;
++
++private:
++	struct mode_condition {
++		bool valid;
++		uint64_t id;
++		int value;
++	};
++
++	std::string int3400_base_path;
++	struct mode_condition modes[LENOVO_MODE_COUNT];
++
++	explicit cthd_sw_oem_lenovo(const std::string &base_path) :
++			int3400_base_path(base_path), modes() {
++	}
++};
++
++#endif /* THD_SW_OEM_LENOVO_H_ */
+-- 
+2.55.0
+

@@ -1,0 +1,150 @@
+From 59f04a640808bc642974b5f0dc9db38d3ce3e53e Mon Sep 17 00:00:00 2001
+From: Artem A <artemabramov@pm.me>
+Date: Sun, 11 Oct 2026 18:51:39 +0400
+Subject: [PATCH 4/6] rapl: notice and adopt external PL1 writes
+
+---
+ src/thd_cdev.h        |  4 ++++
+ src/thd_cdev_rapl.cpp | 39 +++++++++++++++++++++++++++++++++------
+ src/thd_cdev_rapl.h   |  7 ++++++-
+ src/thd_engine.cpp    |  2 ++
+ 4 files changed, 45 insertions(+), 7 deletions(-)
+
+diff --git a/src/thd_cdev.h b/src/thd_cdev.h
+index 3f323bf..fa20101 100644
+--- a/src/thd_cdev.h
++++ b/src/thd_cdev.h
+@@ -141,6 +141,10 @@ public:
+ 	// The engine controls again: the device may have changed meanwhile.
+ 	virtual void thd_cdev_resume_control() {
+ 	}
++	// Called once per poll: notice changes made to the device by someone
++	// else since the last write, so that control continues from the real state
++	virtual void thd_cdev_sync_state() {
++	}
+ 	virtual int thd_cdev_get_index() {
+ 		return index;
+ 	}
+diff --git a/src/thd_cdev_rapl.cpp b/src/thd_cdev_rapl.cpp
+index a719e65..00c52b9 100644
+--- a/src/thd_cdev_rapl.cpp
++++ b/src/thd_cdev_rapl.cpp
+@@ -215,6 +215,9 @@ int cthd_sysfs_cdev_rapl::rapl_update_pl1(int pl1)
+ 		return ret;
+ 	}
+ 
++	// The register has coarser units than uW, so keep what it really holds
++	pl1_written = rapl_read_pl1();
++
+ 	return THD_SUCCESS;
+ }
+ 
+@@ -448,6 +451,7 @@ int cthd_sysfs_cdev_rapl::update() {
+ 			thd_engine->rapl_power_meter.rapl_start_measure_power();
+ 			set_inc_dec_value(-rapl_min_default_step);
+ 			dynamic_phy_max_enable = true;
++			pl1_written = power_on_constraint_0_pwr;
+ 
+ 			return THD_SUCCESS;
+ 		}
+@@ -480,6 +484,7 @@ int cthd_sysfs_cdev_rapl::update() {
+ 
+ 	set_pid_param(-1000, 100, 10);
+ 	curr_state = min_state;
++	pl1_written = rapl_read_pl1();
+ 
+ 	return THD_SUCCESS;
+ }
+@@ -610,16 +615,38 @@ void cthd_sysfs_cdev_rapl::thd_cdev_set_min_state_param(int arg) {
+ 
+ void cthd_sysfs_cdev_rapl::thd_cdev_release_control() {
+ 	cthd_cdev::thd_cdev_release_control();
++	control_released = true;
+ 	// The limit now belongs to someone else, don't overwrite it on exit
+ 	set_restore_enabled(false);
+ }
+ 
+ void cthd_sysfs_cdev_rapl::thd_cdev_resume_control() {
+-	// curr_state is the last value thermald wrote; the limit may have been
+-	// changed while released (get_curr_state(true) doesn't refresh it).
+-	int pl1 = rapl_read_pl1();
+-
+-	if (pl1 > 0)
+-		curr_state = pl1;
++	control_released = false;
++	// The limit may have been changed while released
++	thd_cdev_sync_state();
+ 	set_restore_enabled(true);
+ }
++
++/*
++ * Firmware and other agents can change PL1 behind thermald's back (EC events,
++ * vendor power mode setters, GPU power sharing, resume from suspend). Control
++ * works from curr_state, the last value thermald wrote, so such a change goes
++ * unnoticed: at the bottom of its range thermald considers itself fully
++ * throttled and never acts again, at the top it never restores. Adopt the value
++ * found in the register; passive control then continues from there.
++ */
++void cthd_sysfs_cdev_rapl::thd_cdev_sync_state() {
++	int pl1;
++
++	if (control_released || bios_locked || pl1_written <= 0)
++		return;
++
++	pl1 = rapl_read_pl1();
++	if (pl1 <= 0 || pl1 == pl1_written)
++		return;
++
++	thd_log_info("%s: external PL1 write %d uW (thermald last wrote %d uW), "
++			"adopting it\n", type_str.c_str(), pl1, pl1_written);
++	pl1_written = pl1;
++	curr_state = pl1;
++}
+diff --git a/src/thd_cdev_rapl.h b/src/thd_cdev_rapl.h
+index e7e3611..af95cc8 100644
+--- a/src/thd_cdev_rapl.h
++++ b/src/thd_cdev_rapl.h
+@@ -51,6 +51,9 @@ protected:
+ 	int power_on_constraint_0_pwr;
+ 	int power_on_constraint_0_time_window;
+ 	int power_on_enable_status;
++	// PL1 as read back after thermald's last write, to tell external writes
++	int pl1_written;
++	bool control_released;
+ 	std::string device_name;
+ 	virtual bool read_ppcc_power_limits();
+ 
+@@ -90,7 +93,8 @@ public:
+ 					0), pl0_min_window(0), pl0_max_window(0), pl0_step_pwr(0), bios_locked(
+ 					false), constrained(
+ 					false), power_on_constraint_0_pwr(0), power_on_constraint_0_time_window(
+-					0), power_on_enable_status(0), device_name("TCPU.D0")
++					0), power_on_enable_status(0), pl1_written(0), control_released(
++					false), device_name("TCPU.D0")
+ 	{
+ 		pl1_max_pwr = 0;
+ 		pl1_min_pwr = 0;
+@@ -111,6 +115,7 @@ public:
+ 	void thd_cdev_set_min_state_param(int arg) override;
+ 	void thd_cdev_release_control() override;
+ 	void thd_cdev_resume_control() override;
++	void thd_cdev_sync_state() override;
+ 	static void set_restore_enabled(bool enable);
+ 	int get_phy_max_state() override {
+ 		return phy_max;
+diff --git a/src/thd_engine.cpp b/src/thd_engine.cpp
+index 661a15b..f24ce17 100644
+--- a/src/thd_engine.cpp
++++ b/src/thd_engine.cpp
+@@ -125,6 +125,8 @@ void cthd_engine::thd_engine_thread() {
+ 				continue;
+ 			}
+ 			thd_engine_lock();
++			for (i = 0; i < cdevs.size(); ++i)
++				cdevs[i]->thd_cdev_sync_state();
+ 			// Polling mode enabled. Trigger a temp change message
+ 			for (i = 0; i < zones.size(); ++i) {
+ 				cthd_zone *zone = zones[i].get();
+-- 
+2.55.0
+

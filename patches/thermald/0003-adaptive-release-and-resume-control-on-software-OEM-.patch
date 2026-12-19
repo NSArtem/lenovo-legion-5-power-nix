@@ -1,0 +1,408 @@
+From 3cac9da4a887e336a27987250341a09bbe79ea66 Mon Sep 17 00:00:00 2001
+From: Artem A <artemabramov@pm.me>
+Date: Sun, 11 Oct 2026 18:50:15 +0400
+Subject: [PATCH 3/6] adaptive: release and resume control on software-OEM
+ request
+
+---
+ src/thd_cdev.h                | 10 +++++
+ src/thd_cdev_rapl.cpp         | 16 ++++++++
+ src/thd_cdev_rapl.h           |  3 ++
+ src/thd_cdev_rapl_restore.cpp | 12 ++++++
+ src/thd_engine.cpp            | 52 ++++++++++++++++---------
+ src/thd_engine.h              |  2 +
+ src/thd_engine_adaptive.cpp   | 73 ++++++++++++++++++++++++++++++++---
+ src/thd_engine_adaptive.h     |  5 +++
+ src/thd_gddv.cpp              |  4 +-
+ src/thd_gddv.h                |  3 ++
+ src/thd_sw_oem.h              |  6 +++
+ 11 files changed, 160 insertions(+), 26 deletions(-)
+
+diff --git a/src/thd_cdev.h b/src/thd_cdev.h
+index 0ac594f..3f323bf 100644
+--- a/src/thd_cdev.h
++++ b/src/thd_cdev.h
+@@ -131,6 +131,16 @@ public:
+ 	virtual void thd_cdev_set_read_back_param(bool arg) {
+ 		read_back = arg;
+ 	}
++	// The engine stops controlling: forget all zone/trip activations without
++	// touching the device, whose state is then owned by someone else.
++	virtual void thd_cdev_release_control() {
++		zone_trip_limits.clear();
++		last_state = 0;
++		trend_increase = false;
++	}
++	// The engine controls again: the device may have changed meanwhile.
++	virtual void thd_cdev_resume_control() {
++	}
+ 	virtual int thd_cdev_get_index() {
+ 		return index;
+ 	}
+diff --git a/src/thd_cdev_rapl.cpp b/src/thd_cdev_rapl.cpp
+index e10521b..a719e65 100644
+--- a/src/thd_cdev_rapl.cpp
++++ b/src/thd_cdev_rapl.cpp
+@@ -607,3 +607,19 @@ bool cthd_sysfs_cdev_rapl::read_ppcc_power_limits() {
+ void cthd_sysfs_cdev_rapl::thd_cdev_set_min_state_param(int arg) {
+ 	min_state = curr_state = arg;
+ }
++
++void cthd_sysfs_cdev_rapl::thd_cdev_release_control() {
++	cthd_cdev::thd_cdev_release_control();
++	// The limit now belongs to someone else, don't overwrite it on exit
++	set_restore_enabled(false);
++}
++
++void cthd_sysfs_cdev_rapl::thd_cdev_resume_control() {
++	// curr_state is the last value thermald wrote; the limit may have been
++	// changed while released (get_curr_state(true) doesn't refresh it).
++	int pl1 = rapl_read_pl1();
++
++	if (pl1 > 0)
++		curr_state = pl1;
++	set_restore_enabled(true);
++}
+diff --git a/src/thd_cdev_rapl.h b/src/thd_cdev_rapl.h
+index 169fd41..e7e3611 100644
+--- a/src/thd_cdev_rapl.h
++++ b/src/thd_cdev_rapl.h
+@@ -109,6 +109,9 @@ public:
+ 	void set_tcc(int tcc);
+ 	void set_adaptive_target(struct adaptive_target &target) override;
+ 	void thd_cdev_set_min_state_param(int arg) override;
++	void thd_cdev_release_control() override;
++	void thd_cdev_resume_control() override;
++	static void set_restore_enabled(bool enable);
+ 	int get_phy_max_state() override {
+ 		return phy_max;
+ 	}
+diff --git a/src/thd_cdev_rapl_restore.cpp b/src/thd_cdev_rapl_restore.cpp
+index f59a5a5..1304723 100644
+--- a/src/thd_cdev_rapl_restore.cpp
++++ b/src/thd_cdev_rapl_restore.cpp
+@@ -41,12 +41,17 @@ namespace {
+ 	std::vector<rapl_restore_info> restore_registry;
+ 	std::mutex registry_mutex;
+ 	bool atexit_registered = false;
++	bool restore_enabled = true;
+ 
+ 	// Called by atexit() - restores all RAPL power limits
+ 	void restore_rapl_limits() {
+ 		std::vector<rapl_restore_info> registry_copy;
+ 		{
+ 			std::lock_guard<std::mutex> lock(registry_mutex);
++			if (!restore_enabled) {
++				thd_log_info("RAPL control released, not restoring power limits on exit\n");
++				return;
++			}
+ 			registry_copy = restore_registry;
+ 		}
+ 
+@@ -84,6 +89,13 @@ namespace {
+ 	}
+ }
+ 
++// Skip the restoration on exit while the engine has released control
++void cthd_sysfs_cdev_rapl::set_restore_enabled(bool enable) {
++	std::lock_guard<std::mutex> lock(registry_mutex);
++
++	restore_enabled = enable;
++}
++
+ // Register a RAPL device for restoration on exit
+ void cthd_sysfs_cdev_rapl::register_for_restoration() {
+ 	std::lock_guard<std::mutex> lock(registry_mutex);
+diff --git a/src/thd_engine.cpp b/src/thd_engine.cpp
+index 83aad26..661a15b 100644
+--- a/src/thd_engine.cpp
++++ b/src/thd_engine.cpp
+@@ -112,6 +112,13 @@ void cthd_engine::thd_engine_thread() {
+ 		time(&tm);
+ 		rapl_power_meter.rapl_measure_power();
+ 
++		// Let the engine release or resume control before zones act
++		if (status) {
++			thd_engine_lock();
++			check_engine_control();
++			thd_engine_unlock();
++		}
++
+ 		if (n == 0 || (tm - thz_last_temp_ind_time) >= poll_timeout_sec) {
+ 			if (!status) {
+ 				thd_log_msg("Thermal Daemon is disabled\n");
+@@ -128,7 +135,7 @@ void cthd_engine::thd_engine_thread() {
+ 		}
+ 		if (uevent_fd >= 0 && (poll_fds[uevent_fd].revents & POLLIN)) {
+ 			// Kobj uevent
+-			if (kobj_uevent.check_for_event()) {
++			if (kobj_uevent.check_for_event() && !poll_interval_sec) {
+ 				time_t tm;
+ 
+ 				time(&tm);
+@@ -399,26 +406,33 @@ int cthd_engine::thd_engine_start() {
+ 		if (i == zones.size()) {
+ 			thd_log_info("Proceed without polling mode!\n");
+ 		}
++	}
+ 
+-		if (check_feature(KOBJECT_UEVENT_SUPPORT) == 0) {
+-			thd_log_info("Kobject uevent support is disabled by config file\n");
+-			goto skip_kobj;
+-		}
++	/*
++	 * Thermal zone uevents trigger zone notifications without polling. In
++	 * polling mode they only wake the loop, so that check_engine_control()
++	 * acts on events such as the INT3400 zone's power capability change at
++	 * once instead of at the next poll.
++	 */
++	if (check_feature(KOBJECT_UEVENT_SUPPORT) == 0) {
++		thd_log_info("Kobject uevent support is disabled by config file\n");
++		goto skip_kobj;
++	}
++
++	uevent_fd = poll_fd_cnt;
++	poll_fds[uevent_fd].fd = kobj_uevent.kobj_uevent_open();
++	if (poll_fds[uevent_fd].fd < 0) {
++		thd_log_warn("Invalid kobj_uevent handle\n");
++		uevent_fd = -1;
++		goto skip_kobj;
++	}
++	thd_log_info("FD = %d\n", poll_fds[uevent_fd].fd);
++	kobj_uevent.register_dev_path(
++			(char *) "/devices/virtual/thermal/thermal_zone");
++	poll_fds[uevent_fd].events = POLLIN;
++	poll_fds[uevent_fd].revents = 0;
++	poll_fd_cnt++;
+ 
+-		uevent_fd = poll_fd_cnt;
+-		poll_fds[uevent_fd].fd = kobj_uevent.kobj_uevent_open();
+-		if (poll_fds[uevent_fd].fd < 0) {
+-			thd_log_warn("Invalid kobj_uevent handle\n");
+-			uevent_fd = -1;
+-			goto skip_kobj;
+-		}
+-		thd_log_info("FD = %d\n", poll_fds[uevent_fd].fd);
+-		kobj_uevent.register_dev_path(
+-				(char *) "/devices/virtual/thermal/thermal_zone");
+-		poll_fds[uevent_fd].events = POLLIN;
+-		poll_fds[uevent_fd].revents = 0;
+-		poll_fd_cnt++;
+-	}
+ 	skip_kobj:
+ #ifndef DISABLE_PTHREAD
+ 	// Create thread
+diff --git a/src/thd_engine.h b/src/thd_engine.h
+index ac39eef..9f6f826 100644
+--- a/src/thd_engine.h
++++ b/src/thd_engine.h
+@@ -182,6 +182,8 @@ public:
+ 	void thd_read_default_cooling_devices();
+ 
+ 	virtual void update_engine_state() {};
++	// Runs on every engine loop iteration, before zones are processed
++	virtual void check_engine_control() {};
+ 	virtual int read_thermal_sensors() {
+ 		return 0;
+ 	}
+diff --git a/src/thd_engine_adaptive.cpp b/src/thd_engine_adaptive.cpp
+index a808481..36ac9f5 100644
+--- a/src/thd_engine_adaptive.cpp
++++ b/src/thd_engine_adaptive.cpp
+@@ -593,6 +593,68 @@ void cthd_engine_adaptive::exec_fallback_target(int target) {
+ 	execute_targets(target);
+ }
+ 
++/*
++ * Stop all thermal control: no passive trips and no cooling device writes.
++ * Nothing is reset on the devices, so whatever another agent (e.g. firmware)
++ * sets is left alone. Only hardware protection and firmware remain.
++ */
++void cthd_engine_adaptive::release_control() {
++	for (unsigned int i = 0; i < zones.size(); ++i) {
++		cthd_zone *_zone = zones[i].get();
++
++		_zone->trip_delete_all();
++		if (_zone->zone_active_status())
++			_zone->set_zone_inactive();
++	}
++
++	for (unsigned int i = 0; i < cdevs.size(); ++i)
++		cdevs[i]->thd_cdev_release_control();
++
++	// Make the next update_engine_state() install a policy again
++	current_matched_target = -2;
++	policy_active = 0;
++	int3400_installed = 0;
++	control_released = true;
++}
++
++void cthd_engine_adaptive::resume_control() {
++	for (unsigned int i = 0; i < cdevs.size(); ++i)
++		cdevs[i]->thd_cdev_resume_control();
++
++	control_released = false;
++
++	if (passive_def_only)
++		install_passive_default();
++}
++
++// Release or resume control as the software-OEM state asks
++void cthd_engine_adaptive::update_control_state() {
++	bool release = gddv.sw_oem_release();
++
++	if (release && !control_released) {
++		thd_log_msg("sw-oem: releasing control, no passive control or "
++				"RAPL writes\n");
++		release_control();
++	} else if (!release && control_released) {
++		thd_log_msg("sw-oem: resuming control\n");
++		resume_control();
++	}
++}
++
++/*
++ * Called on every engine loop iteration, before zones are processed. Reads
++ * the software-OEM state once per iteration; when it changed (the INT3400
++ * uevent of a firmware mode change wakes the loop), release or resume control
++ * and re-evaluate the targets right away instead of at the next poll.
++ */
++void cthd_engine_adaptive::check_engine_control() {
++	if (passive_def_only || !gddv.sw_oem_update())
++		return;
++
++	update_control_state();
++	update_engine_state();
++}
++
+ // Called every polling interval
+ void cthd_engine_adaptive::update_engine_state() {
+ 
+@@ -600,11 +662,9 @@ void cthd_engine_adaptive::update_engine_state() {
+ 
+ 	// When This means that gddv doesn't have any conditions
+ 	// no need to do any processing
+-	if (passive_def_only)
++	if (passive_def_only || control_released)
+ 		return;
+ 
+-	gddv.sw_oem_update();
+-
+ 	if (fallback_id < 0)
+ 		target = gddv.evaluate_conditions();
+ 
+@@ -856,7 +916,9 @@ int cthd_engine_adaptive::thd_engine_start() {
+ 		return cthd_engine::thd_engine_start();
+ 	}
+ 
++	// Started in a state that asks to release control: install no policy
+ 	gddv.sw_oem_update();
++	update_control_state();
+ 
+ 	if (gddv.verify_conditions()) {
+ 		// This means that gddv has conditions which thermald can't support
+@@ -881,7 +943,8 @@ int cthd_engine_adaptive::thd_engine_start() {
+ 
+ 				if (psvt) {
+ 					thd_log_info("IETM.D0 found\n");
+-					install_passive_default();
++					if (!control_released)
++						install_passive_default();
+ 				} else {
+ 					gddv.gddv_free();
+ 					return THD_ERROR;
+@@ -894,7 +957,7 @@ int cthd_engine_adaptive::thd_engine_start() {
+ 
+ 	// Check if any conditions can be satisfied at this time
+ 	// If not just install the default passive IETM.D0 table
+-	if (gddv.evaluate_conditions() == -1)
++	if (!control_released && gddv.evaluate_conditions() == -1)
+ 		install_passive_default();
+ 
+ 	thd_log_info("adaptive engine reached end\n");
+diff --git a/src/thd_engine_adaptive.h b/src/thd_engine_adaptive.h
+index fe1404b..3dea5d2 100644
+--- a/src/thd_engine_adaptive.h
++++ b/src/thd_engine_adaptive.h
+@@ -47,6 +47,7 @@ protected:
+ 	int power_slider;
+ 	int int3400_installed;
+ 	int current_matched_target;
++	bool control_released = false;
+ 
+ 	int set_itmt_target(struct adaptive_target &target);
+ 	int install_passive(struct psv *psv);
+@@ -58,6 +59,9 @@ protected:
+ 	void execute_target(struct adaptive_target &target);
+ 	void execute_targets(uint64_t target_id);
+ 	void install_passive_default();
++	void release_control();
++	void resume_control();
++	void update_control_state();
+ 	int set_int3400_base_path();
+ 
+ public:
+@@ -91,6 +95,7 @@ public:
+ 	int thd_engine_init(bool ignore_cpuid_check, bool adaptive) override;
+ 	int thd_engine_start() override;
+ 	void update_engine_state() override;
++	void check_engine_control() override;
+ 	void update_power_slider();
+ };
+ 
+diff --git a/src/thd_gddv.cpp b/src/thd_gddv.cpp
+index 47d2643..dd5ebe2 100644
+--- a/src/thd_gddv.cpp
++++ b/src/thd_gddv.cpp
+@@ -1559,7 +1559,7 @@ void cthd_gddv::set_sw_oem_provider(cthd_sw_oem_provider *provider) {
+ /*
+  * Read the software-OEM state from the provider. Called once per engine
+  * iteration, so that all conditions of one evaluation see the same state.
+- * Returns true if the condition values changed.
++ * Returns true if the condition values or the release request changed.
+  */
+ bool cthd_gddv::sw_oem_update() {
+ 	struct sw_oem_state state;
+@@ -1572,7 +1572,7 @@ bool cthd_gddv::sw_oem_update() {
+ 	if (state.description != sw_oem.description)
+ 		thd_log_info("sw-oem: %s\n", state.description.c_str());
+ 
+-	changed = state.values != sw_oem.values;
++	changed = state.values != sw_oem.values || state.release != sw_oem.release;
+ 	sw_oem = state;
+ 
+ 	return changed;
+diff --git a/src/thd_gddv.h b/src/thd_gddv.h
+index 7df2ea7..cd67f17 100644
+--- a/src/thd_gddv.h
++++ b/src/thd_gddv.h
+@@ -323,6 +323,9 @@ public:
+ 	ppcc_t* get_ppcc_param(const std::string& name);
+ 	void set_sw_oem_provider(cthd_sw_oem_provider *provider);
+ 	bool sw_oem_update();
++	bool sw_oem_release() const {
++		return sw_oem_provider && sw_oem.release;
++	}
+ 	int gddv_init(std::string& base_path);
+ 	std::unique_ptr<char[]> gddv_load(size_t *size);
+ 	void gddv_free(void);
+diff --git a/src/thd_sw_oem.h b/src/thd_sw_oem.h
+index f4ef8e2..39b6615 100644
+--- a/src/thd_sw_oem.h
++++ b/src/thd_sw_oem.h
+@@ -36,6 +36,12 @@ struct sw_oem_state {
+ 	std::map<uint64_t, int> values;
+ 	// What the values were derived from, for the log
+ 	std::string description;
++	/*
++	 * Release all thermal control while set: no passive control and no
++	 * cooling device writes, e.g. in a mode where the firmware applies user
++	 * set limits itself. The values are ignored then.
++	 */
++	bool release = false;
+ };
+ 
+ class cthd_sw_oem_provider {
+-- 
+2.55.0
+

@@ -1,0 +1,328 @@
+From bb43a86946511044186faeffbd583f7ffb1c4520 Mon Sep 17 00:00:00 2001
+From: Artem A <artemabramov@pm.me>
+Date: Sun, 11 Oct 2026 18:57:34 +0400
+Subject: [PATCH 6/6] adaptive: add --sw-oem-config to map platform profiles to
+ software-OEM conditions
+
+---
+ Android.mk                |   1 +
+ Makefile.am               |   1 +
+ man/thermald.8            |  20 +++++++
+ src/main.cpp              |   7 +++
+ src/thd_gddv.cpp          |   4 ++
+ src/thd_sw_oem_config.cpp | 121 ++++++++++++++++++++++++++++++++++++++
+ src/thd_sw_oem_config.h   |  61 +++++++++++++++++++
+ src/thermald.h            |   1 +
+ 8 files changed, 216 insertions(+)
+ create mode 100644 src/thd_sw_oem_config.cpp
+ create mode 100644 src/thd_sw_oem_config.h
+
+diff --git a/Android.mk b/Android.mk
+index b4b84d9..8119f86 100644
+--- a/Android.mk
++++ b/Android.mk
+@@ -45,6 +45,7 @@ LOCAL_SRC_FILES := \
+ 		src/LzmaDec.c \
+ 		src/thd_gddv.cpp \
+ 		src/thd_sw_oem_lenovo.cpp \
++		src/thd_sw_oem_config.cpp \
+ 		src/thd_platform.cpp \
+ 		src/thd_platform_intel.cpp \
+ 		src/thd_platform_arm.cpp \
+diff --git a/Makefile.am b/Makefile.am
+index 64d1a00..0aab548 100644
+--- a/Makefile.am
++++ b/Makefile.am
+@@ -83,6 +83,7 @@ thermald_SOURCES = \
+ 	src/thd_zone_rapl_power.cpp \
+ 	src/thd_gddv.cpp \
+ 	src/thd_sw_oem_lenovo.cpp \
++	src/thd_sw_oem_config.cpp \
+ 	thermald-resource.c \
+ 	src/thd_lzma_dec.cpp \
+ 	src/LzmaDec.c \
+diff --git a/man/thermald.8 b/man/thermald.8
+index 3df7359..16e1fb3 100644
+--- a/man/thermald.8
++++ b/man/thermald.8
+@@ -122,6 +122,26 @@ up with lower power limits.
+ .B \-\-adaptive
+ Use DPTF adaptive tables when present. This will ignore thermald config via
+ xml files.
++Software-OEM conditions in these tables (IDs 0x2000 and above), which OEM
++software sets on other operating systems, never match unless they can be
++derived: on Lenovo systems whose tables select the thermal mode targets this
++way, thermald derives them from the firmware thermal mode and power source
++(INT3400 odvp1 and odvp4), and releases control in modes where the firmware
++applies the limits itself (custom) or no target exists. The mapping is
++resolved by target name and logged at startup; tables that don't map
++unambiguously are handled as on other systems.
++.TP
++.BI \-\-sw-oem-config= file
++Adaptive mode: map ACPI platform profiles to software-OEM condition values
++instead of deriving them. Overrides the built-in derivation. Each line is a
++profile followed by condition=value pairs, e.g. "performance 0x3004=1";
++conditions not listed for the active profile evaluate as 0. A profile
++followed by the keyword "unmanaged" (e.g. "custom unmanaged", where firmware
++applies user set limits itself) releases all thermal control while it is
++active: no passive control and no RAPL writes, only hardware protection and
++firmware remain. Power limits are then not restored on exit. Profiles not in
++the file are handled as usual: if no target matches, the default passive
++table is used. The power source is not part of the mapping.
+ .TP
+ .B \-\-test-mode
+ Force use adaptive mode and exit if not supported, instead of restarting in
+diff --git a/src/main.cpp b/src/main.cpp
+index 5172a4a..45241eb 100644
+--- a/src/main.cpp
++++ b/src/main.cpp
+@@ -81,6 +81,9 @@ bool ignore_critical = false;
+ bool power_floor_enable = false;
+ bool adaptive_perf_enable = false;
+ 
++// Platform profile to software-OEM adaptive condition mapping
++gchar *sw_oem_config_file = nullptr;
++
+ // check cpuid
+ static gboolean ignore_cpuid_check = false;
+ 
+@@ -240,6 +243,10 @@ int main(int argc, char *argv[]) {
+ 			{ "power-floor-enable", 0, 0, G_OPTION_ARG_NONE,
+ 						&power_floor_enable, N_(
+ 						"Handle power floor event"), nullptr },
++			{ "sw-oem-config", 0, 0, G_OPTION_ARG_STRING,
++						&sw_oem_config_file, N_(
++						"Adaptive mode: file mapping ACPI platform profiles to "
++						"software-OEM condition values, or unmanaged"), nullptr },
+ 			{ nullptr, 0, 0,
+ 					G_OPTION_ARG_NONE, nullptr, nullptr, nullptr } };
+ 
+diff --git a/src/thd_gddv.cpp b/src/thd_gddv.cpp
+index b3da5a5..0b4ed77 100644
+--- a/src/thd_gddv.cpp
++++ b/src/thd_gddv.cpp
+@@ -33,6 +33,7 @@
+ #include <sstream>
+ #include <sys/types.h>
+ #include "thd_gddv.h"
++#include "thd_sw_oem_config.h"
+ #include "thd_sw_oem_lenovo.h"
+ #include "thd_util.h"
+ 
+@@ -2262,6 +2263,9 @@ skip_load:
+ 		return THD_FATAL_ERROR;
+ 	}
+ 
++	// An explicit mapping overrides the built-in providers
++	if (!sw_oem_provider && sw_oem_config_file)
++		set_sw_oem_provider(cthd_sw_oem_config::create(sw_oem_config_file));
+ 	if (!sw_oem_provider)
+ 		set_sw_oem_provider(cthd_sw_oem_lenovo::create(int3400_base_path,
+ 				conditions, targets));
+diff --git a/src/thd_sw_oem_config.cpp b/src/thd_sw_oem_config.cpp
+new file mode 100644
+index 0000000..eb9c248
+--- /dev/null
++++ b/src/thd_sw_oem_config.cpp
+@@ -0,0 +1,121 @@
++/*
++ * thd_sw_oem_config.cpp: Software-OEM conditions from a user mapping file
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License version
++ * 2 or later as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA
++ * 02110-1301, USA.
++ *
++ */
++
++#include <inttypes.h>
++#include <fstream>
++#include <memory>
++#include <sstream>
++#include <stdexcept>
++#include "thd_sw_oem_config.h"
++#include "thd_gddv.h"
++#include "thd_sys_fs.h"
++
++cthd_sw_oem_config* cthd_sw_oem_config::create(const char *path) {
++	std::ifstream f(path);
++	std::string line;
++	int line_no = 0;
++
++	if (!f.is_open()) {
++		thd_log_warn("Unable to open software-OEM config %s\n", path);
++		return nullptr;
++	}
++
++	std::unique_ptr<cthd_sw_oem_config> config(new cthd_sw_oem_config(path));
++
++	while (std::getline(f, line)) {
++		++line_no;
++
++		size_t pos = line.find('#');
++		if (pos != std::string::npos)
++			line.erase(pos);
++
++		std::istringstream tokens(line);
++		std::string profile, entry;
++		if (!(tokens >> profile))
++			continue;
++
++		std::map<uint64_t, int> &values = config->profiles[profile];
++		while (tokens >> entry) {
++			if (entry == "unmanaged") {
++				config->unmanaged.insert(profile);
++				thd_log_info("sw-oem: profile %s unmanaged\n", profile.c_str());
++				continue;
++			}
++
++			size_t eq = entry.find('=');
++			uint64_t id;
++			int value;
++
++			try {
++				if (eq == std::string::npos)
++					throw std::invalid_argument(entry);
++				id = std::stoull(entry.substr(0, eq), nullptr, 0);
++				value = std::stoi(entry.substr(eq + 1), nullptr, 0);
++			} catch (...) {
++				thd_log_warn("%s:%d: invalid entry '%s'\n", path, line_no,
++						entry.c_str());
++				continue;
++			}
++
++			if (id < SW_OEM_CONDITION_BASE_ID
++					|| id >= PARTICIPANT_CONDITION_BASE_ID) {
++				thd_log_warn("%s:%d: condition %#" PRIx64
++						" is not a software-OEM condition\n", path, line_no, id);
++				continue;
++			}
++
++			values[id] = value;
++			thd_log_info("sw-oem: profile %s condition %#" PRIx64 " = %d\n",
++					profile.c_str(), id, value);
++		}
++	}
++
++	for (std::set<std::string>::const_iterator it = config->unmanaged.begin();
++			it != config->unmanaged.end(); ++it) {
++		if (!config->profiles[*it].empty())
++			thd_log_warn("sw-oem: profile %s is unmanaged, its conditions are "
++					"ignored\n", it->c_str());
++	}
++
++	return config.release();
++}
++
++void cthd_sw_oem_config::update(struct sw_oem_state &state) {
++	csys_fs sysfs("/sys/firmware/acpi/");
++	std::string profile;
++
++	if (sysfs.read("platform_profile", profile) < 0) {
++		state.description = "can't read the platform profile: no software-OEM "
++				"condition set";
++		return;
++	}
++
++	state.description = "platform profile " + profile;
++
++	if (unmanaged.count(profile)) {
++		state.description += ": unmanaged, releasing control";
++		state.release = true;
++		return;
++	}
++
++	std::map<std::string, std::map<uint64_t, int>>::const_iterator it =
++			profiles.find(profile);
++	if (it != profiles.end())
++		state.values = it->second;
++}
+diff --git a/src/thd_sw_oem_config.h b/src/thd_sw_oem_config.h
+new file mode 100644
+index 0000000..61ac6d7
+--- /dev/null
++++ b/src/thd_sw_oem_config.h
+@@ -0,0 +1,61 @@
++/*
++ * thd_sw_oem_config.h: Software-OEM conditions from a user mapping file
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License version
++ * 2 or later as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA
++ * 02110-1301, USA.
++ *
++ */
++
++#ifndef THD_SW_OEM_CONFIG_H_
++#define THD_SW_OEM_CONFIG_H_
++
++#include <map>
++#include <set>
++#include <string>
++#include "thd_sw_oem.h"
++
++/*
++ * --sw-oem-config: software-OEM condition values per ACPI platform profile,
++ * one profile per line:
++ *
++ *   # profile  condition=value ...
++ *   performance  0x3004=1
++ *   balanced     0x3003=1
++ *   custom       unmanaged
++ *
++ * Conditions not listed for the active profile evaluate as 0. A profile
++ * marked "unmanaged" releases thermal control while it is active.
++ * It overrides any built-in provider.
++ */
++class cthd_sw_oem_config: public cthd_sw_oem_provider {
++public:
++	// nullptr if the file can't be read
++	static cthd_sw_oem_config* create(const char *path);
++
++	const char* get_name() const override {
++		return name.c_str();
++	}
++	void update(struct sw_oem_state &state) override;
++
++private:
++	std::string name;
++	std::map<std::string, std::map<uint64_t, int>> profiles;
++	std::set<std::string> unmanaged;
++
++	explicit cthd_sw_oem_config(const char *path) :
++			name(std::string("platform profile mapping ") + path) {
++	}
++};
++
++#endif /* THD_SW_OEM_CONFIG_H_ */
+diff --git a/src/thermald.h b/src/thermald.h
+index aa02cdb..5dfe7c6 100644
+--- a/src/thermald.h
++++ b/src/thermald.h
+@@ -119,4 +119,5 @@ extern bool disable_active_power;
+ extern bool ignore_critical;
+ extern bool power_floor_enable;
+ extern bool adaptive_perf_enable;
++extern gchar *sw_oem_config_file;
+ #endif
+-- 
+2.55.0
+

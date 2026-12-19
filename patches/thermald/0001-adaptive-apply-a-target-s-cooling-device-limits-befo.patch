@@ -1,0 +1,80 @@
+From 2f11b3bdf10ec03e1c2fdf040d2468d3ae12610d Mon Sep 17 00:00:00 2001
+From: Artem A <artemabramov@pm.me>
+Date: Mon, 12 Oct 2026 00:23:40 +0400
+Subject: [PATCH 1/6] adaptive: apply a target's cooling device limits before
+ its PSVT
+
+---
+ src/thd_engine_adaptive.cpp | 33 +++++++++++++++++++++++----------
+ src/thd_engine_adaptive.h   |  1 +
+ 2 files changed, 24 insertions(+), 10 deletions(-)
+
+diff --git a/src/thd_engine_adaptive.cpp b/src/thd_engine_adaptive.cpp
+index 7a48199..8e8f235 100644
+--- a/src/thd_engine_adaptive.cpp
++++ b/src/thd_engine_adaptive.cpp
+@@ -566,14 +566,31 @@ void cthd_engine_adaptive::execute_target(struct adaptive_target &target) {
+ 		cdev->set_adaptive_target(target);
+ }
+ 
++/*
++ * Execute all entries of a target, the cooling device limits (PL1MAX, PL1MIN,
++ * PL2PowerLimit, ...) before the PSVT and ITMT ones. Installing a PSVT resets
++ * the cooling devices of the previous trips to their minimum state, which has
++ * to be the new target's already: otherwise the previous target's PL1MAX is
++ * written first, e.g. an AC limit right after switching to a battery target.
++ */
++void cthd_engine_adaptive::execute_targets(uint64_t target_id) {
++	for (int pass = 0; pass < 2; ++pass) {
++		for (unsigned int i = 0; i < gddv.targets.size(); ++i) {
++			struct adaptive_target &target = gddv.targets[i];
++			bool int3400 = target.code == "PSVT" || target.code == "ITMT"
++					|| target.code == "ITMT3";
++
++			if (target.target_id != target_id || int3400 != (pass == 1))
++				continue;
++			execute_target(target);
++		}
++	}
++}
++
+ void cthd_engine_adaptive::exec_fallback_target(int target) {
+ 	thd_log_debug("exec_fallback_target %d\n", target);
+ 	int3400_installed = 0;
+-	for (int i = 0; i < (int) gddv.targets.size(); i++) {
+-		if (gddv.targets[i].target_id != (uint64_t) target)
+-			continue;
+-		execute_target(gddv.targets[i]);
+-	}
++	execute_targets(target);
+ }
+ 
+ // Called every polling interval
+@@ -613,11 +630,7 @@ void cthd_engine_adaptive::update_engine_state() {
+ 	int3400_installed = 0;
+ 
+ 	if (target > 0) {
+-		for (int i = 0; i < (int) gddv.targets.size(); i++) {
+-			if (gddv.targets[i].target_id != (uint64_t) target)
+-				continue;
+-			execute_target(gddv.targets[i]);
+-		}
++		execute_targets(target);
+ 		policy_active = 1;
+ 	}
+ 
+diff --git a/src/thd_engine_adaptive.h b/src/thd_engine_adaptive.h
+index b39b68c..fe1404b 100644
+--- a/src/thd_engine_adaptive.h
++++ b/src/thd_engine_adaptive.h
+@@ -56,6 +56,7 @@ protected:
+ 	void set_int3400_target(struct adaptive_target &target);
+ 	void exec_fallback_target(int target);
+ 	void execute_target(struct adaptive_target &target);
++	void execute_targets(uint64_t target_id);
+ 	void install_passive_default();
+ 	int set_int3400_base_path();
+ 
+-- 
+2.55.0
+

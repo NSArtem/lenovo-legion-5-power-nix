@@ -1,0 +1,254 @@
+From 7a7321741133e7c646f6f9c3bd3cb14ce88da5a6 Mon Sep 17 00:00:00 2001
+From: Artem A <artemabramov@pm.me>
+Date: Sun, 11 Oct 2026 18:49:16 +0400
+Subject: [PATCH 2/6] adaptive: evaluate software-OEM conditions from a
+ provider
+
+---
+ src/thd_engine_adaptive.cpp |  4 +++
+ src/thd_gddv.cpp            | 69 ++++++++++++++++++++++++++++++++++---
+ src/thd_gddv.h              | 12 +++++--
+ src/thd_sw_oem.h            | 50 +++++++++++++++++++++++++++
+ 4 files changed, 128 insertions(+), 7 deletions(-)
+ create mode 100644 src/thd_sw_oem.h
+
+diff --git a/src/thd_engine_adaptive.cpp b/src/thd_engine_adaptive.cpp
+index 8e8f235..a808481 100644
+--- a/src/thd_engine_adaptive.cpp
++++ b/src/thd_engine_adaptive.cpp
+@@ -603,6 +603,8 @@ void cthd_engine_adaptive::update_engine_state() {
+ 	if (passive_def_only)
+ 		return;
+ 
++	gddv.sw_oem_update();
++
+ 	if (fallback_id < 0)
+ 		target = gddv.evaluate_conditions();
+ 
+@@ -854,6 +856,8 @@ int cthd_engine_adaptive::thd_engine_start() {
+ 		return cthd_engine::thd_engine_start();
+ 	}
+ 
++	gddv.sw_oem_update();
++
+ 	if (gddv.verify_conditions()) {
+ 		// This means that gddv has conditions which thermald can't support
+ 		// Doesn't mean that the conditions supported by thermald matches
+diff --git a/src/thd_gddv.cpp b/src/thd_gddv.cpp
+index 303f786..47d2643 100644
+--- a/src/thd_gddv.cpp
++++ b/src/thd_gddv.cpp
+@@ -509,10 +509,17 @@ void cthd_gddv::dump_apct() {
+ 
+ 			if (condition_set[j].condition < ARRAY_SIZE(condition_names)) {
+ 				cond_name = condition_names[condition_set[j].condition];
+-			} else if (condition_set[j].condition >= 0x1000 && condition_set[j].condition < 0x10000) {
++			} else if (condition_set[j].condition >= OEM_CONDITION_BASE_ID
++					&& condition_set[j].condition < SW_OEM_CONDITION_BASE_ID) {
+ 				std::ostringstream msg;
+ 
+-				msg << "Oem" << (condition_set[j].condition - 0x1000 + 6);
++				msg << "Oem" << (condition_set[j].condition - OEM_CONDITION_BASE_ID + 6);
++				cond_name = msg.str();
++			} else if (condition_set[j].condition >= SW_OEM_CONDITION_BASE_ID
++					&& condition_set[j].condition < PARTICIPANT_CONDITION_BASE_ID) {
++				std::ostringstream msg;
++
++				msg << "SwOem(0x" << std::hex << condition_set[j].condition << ")";
+ 				cond_name = msg.str();
+ 			} else if (condition_set[j].condition == OS_type) {
+ 				cond_name = "OS_Type";
+@@ -1392,14 +1399,17 @@ int cthd_gddv::verify_condition(const struct condition& condition) {
+ 	 * mapping, so evaluation fails quietly and the containing condition
+ 	 * set never matches - the same outcome as when they were misread as
+ 	 * ODVP variables, without the per-poll odvpN read errors.
++	 * With a software-OEM provider they are evaluated from its values.
+ 	 */
+ 	if (condition.condition >= adaptive_condition(SW_OEM_CONDITION_BASE_ID)
+ 			&& condition.condition < adaptive_condition(PARTICIPANT_CONDITION_BASE_ID)) {
++		if (sw_oem_provider)
++			return 0;
++
+ 		thd_log_info(
+ 				"Software-OEM condition %" PRIu64
+-				" (SwOem%" PRIu64 ") is set by OEM software via DPTF, not available on Linux; the condition set using it will never match\n",
+-				condition.condition,
+-				condition.condition - SW_OEM_CONDITION_BASE_ID);
++				" (SwOem(0x%" PRIx64 ")) is set by OEM software via DPTF, not available on Linux; the condition set using it will never match\n",
++				condition.condition, condition.condition);
+ 		return 0;
+ 	}
+ 
+@@ -1538,6 +1548,51 @@ int cthd_gddv::evaluate_oem_condition(const struct condition& condition) {
+ 	return THD_ERROR;
+ }
+ 
++void cthd_gddv::set_sw_oem_provider(cthd_sw_oem_provider *provider) {
++	sw_oem_provider.reset(provider);
++	sw_oem = sw_oem_state();
++	if (provider)
++		thd_log_info("sw-oem: software-OEM conditions from %s\n",
++				provider->get_name());
++}
++
++/*
++ * Read the software-OEM state from the provider. Called once per engine
++ * iteration, so that all conditions of one evaluation see the same state.
++ * Returns true if the condition values changed.
++ */
++bool cthd_gddv::sw_oem_update() {
++	struct sw_oem_state state;
++	bool changed;
++
++	if (!sw_oem_provider)
++		return false;
++
++	sw_oem_provider->update(state);
++	if (state.description != sw_oem.description)
++		thd_log_info("sw-oem: %s\n", state.description.c_str());
++
++	changed = state.values != sw_oem.values;
++	sw_oem = state;
++
++	return changed;
++}
++
++// Conditions the provider doesn't list evaluate as 0
++int cthd_gddv::evaluate_sw_oem_condition(const struct condition& condition) {
++	int value = 0;
++
++	if (!sw_oem_provider)
++		return THD_ERROR;
++
++	std::map<uint64_t, int>::const_iterator it = sw_oem.values.find(
++			condition.condition);
++	if (it != sw_oem.values.end())
++		value = it->second;
++
++	return compare_condition(condition, value);
++}
++
+ int cthd_gddv::evaluate_temperature_condition(
+ 		struct condition condition) {
+ 	std::string sensor_name;
+@@ -1697,6 +1752,10 @@ int cthd_gddv::evaluate_condition(struct condition& condition) {
+ 					&& condition.condition < (adaptive_condition) SW_OEM_CONDITION_BASE_ID))
+ 		ret = evaluate_oem_condition(condition);
+ 
++	if (condition.condition >= (adaptive_condition) SW_OEM_CONDITION_BASE_ID
++			&& condition.condition < (adaptive_condition) PARTICIPANT_CONDITION_BASE_ID)
++		ret = evaluate_sw_oem_condition(condition);
++
+ 	if (condition.condition == Temperature
+ 			|| condition.condition == Temperature_without_hysteresis
+ 			|| condition.condition == (adaptive_condition) 0) {
+diff --git a/src/thd_gddv.h b/src/thd_gddv.h
+index 5592890..7df2ea7 100644
+--- a/src/thd_gddv.h
++++ b/src/thd_gddv.h
+@@ -33,6 +33,7 @@
+ 
+ #include <memory>
+ #include "thd_engine.h"
++#include "thd_sw_oem.h"
+ #include "thd_trt_art_reader.h"
+ 
+ #define DECI_KELVIN_TO_CELSIUS(t)       ({                      \
+@@ -108,8 +109,9 @@ enum adaptive_condition : uint32_t { // NOLINT(performance-enum-size)
+  *     OEM variables exported by the firmware as odvpN sysfs entries.
+  * [SW_OEM_CONDITION_BASE_ID, PARTICIPANT_CONDITION_BASE_ID)
+  *     Software-OEM conditions set at runtime by OEM software through the
+- *     DPTF/ESIF interface. These have no equivalent on Linux, so thermald
+- *     never matches them instead of misreading them as ODVP variables.
++ *     DPTF/ESIF interface. These have no equivalent on Linux: they never
++ *     match unless a software-OEM provider derives their values, see
++ *     thd_sw_oem.h.
+  */
+ #define OEM_CONDITION_BASE_ID		0x1000
+ #define SW_OEM_CONDITION_BASE_ID	0x2000
+@@ -238,6 +240,9 @@ private:
+ 	 * cannot walk off the end of attacker-controlled buffers.
+ 	 */
+ 	int gddv_cur_buf_len;
++	// Derives the software-OEM condition values, if any (see thd_sw_oem.h)
++	std::unique_ptr<cthd_sw_oem_provider> sw_oem_provider;
++	struct sw_oem_state sw_oem;
+ 	void destroy_dynamic_sources();
+ 	int get_type(char *object, int *offset);
+ 	uint64_t get_uint64(char *object, int *offset);
+@@ -276,6 +281,7 @@ private:
+ 	int evaluate_platform_type_condition(const struct condition& condition);
+ 	int evaluate_power_slider_condition(const struct condition& condition);
+ 	int evaluate_os_type_condition(const struct condition& condition);
++	int evaluate_sw_oem_condition(const struct condition& condition);
+ 	int evaluate_condition(struct condition& condition);
+ 	int evaluate_condition_set(std::vector<struct condition>& condition_set);
+ 	void exec_fallback_target(int target);
+@@ -315,6 +321,8 @@ public:
+ 	std::vector<struct vspt_entry> vspts;
+ 
+ 	ppcc_t* get_ppcc_param(const std::string& name);
++	void set_sw_oem_provider(cthd_sw_oem_provider *provider);
++	bool sw_oem_update();
+ 	int gddv_init(std::string& base_path);
+ 	std::unique_ptr<char[]> gddv_load(size_t *size);
+ 	void gddv_free(void);
+diff --git a/src/thd_sw_oem.h b/src/thd_sw_oem.h
+new file mode 100644
+index 0000000..f4ef8e2
+--- /dev/null
++++ b/src/thd_sw_oem.h
+@@ -0,0 +1,50 @@
++/*
++ * thd_sw_oem.h: Software-OEM adaptive conditions
++ *
++ * This program is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU General Public License version
++ * 2 or later as published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++ * GNU General Public License for more details.
++ *
++ * You should have received a copy of the GNU General Public License
++ * along with this program; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA
++ * 02110-1301, USA.
++ *
++ */
++
++#ifndef THD_SW_OEM_H_
++#define THD_SW_OEM_H_
++
++#include <stdint.h>
++#include <map>
++#include <string>
++
++/*
++ * Software-OEM conditions (adaptive condition IDs in
++ * [SW_OEM_CONDITION_BASE_ID, PARTICIPANT_CONDITION_BASE_ID)) are set at
++ * runtime by OEM software through DPTF/ESIF on other operating systems.
++ * Some OEMs select their per-mode targets only this way. A provider derives
++ * the values on Linux, e.g. from what the firmware already publishes.
++ */
++struct sw_oem_state {
++	// Condition values; conditions not listed evaluate as 0
++	std::map<uint64_t, int> values;
++	// What the values were derived from, for the log
++	std::string description;
++};
++
++class cthd_sw_oem_provider {
++public:
++	virtual ~cthd_sw_oem_provider() {
++	}
++	virtual const char* get_name() const = 0;
++	// Read the platform state; called once per engine iteration
++	virtual void update(struct sw_oem_state &state) = 0;
++};
++
++#endif /* THD_SW_OEM_H_ */
+-- 
+2.55.0
+
